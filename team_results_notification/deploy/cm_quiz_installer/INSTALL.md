@@ -7,7 +7,8 @@ Copy this folder to the game PC (e.g. `C:\WebAppServer` or `D:\CM_Quiz`) and run
 | File / folder | Role |
 |---------------|------|
 | `server_runner.exe` | API on port **8000** |
-| `serve_no_cache.exe` | PWA static files on port **8080** |
+| `serve_with_cache.exe` | PWA static files on port **8080** (preferred — caches CanvasKit/fonts on phones) |
+| `serve_no_cache.exe` | PWA static files on port **8080** (dev / always fresh; used if cached server missing) |
 | `web\` | Flutter release build (`flutter build web --release --no-web-resources-cdn`) |
 | `.env` | Created/updated by `Install-CMQuiz.ps1` |
 
@@ -28,9 +29,21 @@ Install into another path:
 .\Install-CMQuiz.ps1 -TargetDir "D:\CM_Quiz"
 ```
 
+## Web static server (8080)
+
+Build **cached** server for game night (from repo `team_results_notification`):
+
+```powershell
+pip install pyinstaller
+pyinstaller serve_with_cache.spec
+# Copy dist\serve_with_cache.exe into this package folder
+```
+
+Keep **`serve_no_cache.py`** / **`serve_no_cache.exe`** for development when every reload must fetch the latest build.
+
 ## Start / stop (each game)
 
-- **Start:** double-click `Start-QuzeGame.bat` or run `.\Start-QuzeGame.ps1`
+- **Start:** double-click `Start-QuzeGame.bat` or run `.\Start-QuzeGame.ps1` (uses `serve_with_cache.exe` when present)
 - **Stop:** `.\Stop-QuzeGame.ps1` or close both server windows
 
 Players open: **`http://<LAN-IP>:8080/`** (printed at start).
