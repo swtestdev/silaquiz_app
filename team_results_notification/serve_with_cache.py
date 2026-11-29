@@ -20,8 +20,8 @@ import sys
 
 PORT = 8080
 
-# 7 days — long enough for one event; redeploy web\\ for app updates
-LONG_CACHE = "public, max-age=604800, immutable"
+# 1 day — covers multiple game runs same day; static assets refresh daily after deploy
+LONG_CACHE = "public, max-age=86400"
 NO_CACHE = "no-store, no-cache, must-revalidate, max-age=0"
 
 _NO_CACHE_NAMES = frozenset(
@@ -99,7 +99,7 @@ def main() -> None:
 
     with socketserver.TCPServer(("", PORT), CachedHTTPRequestHandler) as httpd:
         print(f"Serving with selective cache on http://0.0.0.0:{PORT}")
-        print("Long cache: canvaskit/, assets/, icons/, .wasm")
+        print("Long cache (1 day): canvaskit/, assets/, icons/, .wasm")
         print("No cache: index.html, main.dart.js, flutter_bootstrap.js, version.json")
         print("\nAccess at: http://YOUR_PC_IP:8080/")
         print("Press Ctrl+C to stop")
