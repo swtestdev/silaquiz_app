@@ -2,13 +2,25 @@ $Root = $PSScriptRoot
 . (Join-Path $Root 'scripts\Get-LanIPv4.ps1')
 
 $api = Join-Path $Root 'server_runner.exe'
-$web = Join-Path $Root 'serve_no_cache.exe'
+$webCached = Join-Path $Root 'serve_with_cache.exe'
+$webNoCache = Join-Path $Root 'serve_no_cache.exe'
 
-foreach ($exe in @($api, $web)) {
-    if (-not (Test-Path $exe)) {
-        Write-Error "Missing: $exe"
-        exit 1
-    }
+if (-not (Test-Path $api)) {
+    Write-Error "Missing: $api"
+    exit 1
+}
+
+$web = $null
+$webLabel = $null
+if (Test-Path $webCached) {
+    $web = $webCached
+    $webLabel = 'serve_with_cache (cached static, port 8080)'
+} elseif (Test-Path $webNoCache) {
+    $web = $webNoCache
+    $webLabel = 'serve_no_cache (no-cache static, port 8080)'
+} else {
+    Write-Error "Missing web server EXE: serve_with_cache.exe or serve_no_cache.exe"
+    exit 1
 }
 
 $lan = Get-LanIPv4
@@ -24,7 +36,7 @@ Start-Process -FilePath $api -WorkingDirectory $Root -WindowStyle Normal
 
 Start-Sleep -Seconds 2
 
-Write-Host 'Starting serve_no_cache (port 8080)...'
+Write-Host "Starting $webLabel..."
 Start-Process -FilePath $web -WorkingDirectory $Root -WindowStyle Normal
 
 Write-Host ''

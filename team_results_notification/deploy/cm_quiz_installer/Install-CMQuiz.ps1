@@ -71,11 +71,13 @@ if (-not $SkipFirewall) {
     }
 }
 
-foreach ($required in @('server_runner.exe', 'serve_no_cache.exe')) {
-    $p = Join-Path $PackageRoot $required
-    if (-not (Test-Path $p)) {
-        Write-Warning "Missing: $required - copy binaries into the package folder."
-    }
+if (-not (Test-Path (Join-Path $PackageRoot 'server_runner.exe'))) {
+    Write-Warning 'Missing: server_runner.exe - copy binaries into the package folder.'
+}
+$hasWeb = (Test-Path (Join-Path $PackageRoot 'serve_with_cache.exe')) -or
+    (Test-Path (Join-Path $PackageRoot 'serve_no_cache.exe'))
+if (-not $hasWeb) {
+    Write-Warning 'Missing: serve_with_cache.exe (recommended) or serve_no_cache.exe for port 8080.'
 }
 
 $webIndex = Join-Path $PackageRoot 'web\index.html'
