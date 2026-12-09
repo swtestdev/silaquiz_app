@@ -116,6 +116,9 @@ _round_track_final_timer: int = 0
 _question_track_count_frozen_at: Dict[str, datetime] = {}
 _round_final_count_frozen_at: Dict[str, datetime] = {}
 
+# Round-mode auto-grade idempotency (active_game_id:round_name), mirrors DB round_graded_at.
+_round_grading_committed: Set[str] = set()
+
 # Player state for transition-only + 3s cooldown (keys: user_id)
 _last_player_track_ws_connected: Dict[int, bool] = {}
 _last_player_track_visible: Dict[int, bool] = {}
@@ -856,18 +859,31 @@ async def _emit_server_stop_timer(
                     .first()
                 )
                 if active_game and active_game.is_started == "running":
-                    _apply_grading_on_timer_end(
-                        db_grade,
-                        active_game,
-                        game_table_name,
-                        game_name_safe,
-                        question_id=question_id,
+                    skip_round_mode_q = (
+                        _resolve_type_game_for_round(
+                            db_grade, game_table_name, round_name
+                        )
+                        != 0
                     )
-                    logger.info(
-                        "Server expiry auto-grade (question) game=%s qid=%s",
-                        game_name_safe,
-                        question_id,
-                    )
+                    if skip_round_mode_q:
+                        logger.info(
+                            "Skip question auto-grade (round mode) game=%s qid=%s",
+                            game_name_safe,
+                            question_id,
+                        )
+                    else:
+                        _apply_grading_on_timer_end(
+                            db_grade,
+                            active_game,
+                            game_table_name,
+                            game_name_safe,
+                            question_id=question_id,
+                        )
+                        logger.info(
+                            "Server expiry auto-grade (question) game=%s qid=%s",
+                            game_name_safe,
+                            question_id,
+                        )
             except asyncio.CancelledError:
                 raise
             except Exception as e:
@@ -1132,7 +1148,8 @@ def ensure_game_round_summary_table(db: Session, active_game: ActiveGame) -> Non
             round_name VARCHAR(255) NOT NULL,
             round_slide INT NULL,
             round_started_at TIMESTAMP NULL,
-            round_ended_at TIMESTAMP NULL
+            round_ended_at TIMESTAMP NULL,
+            round_graded_at TIMESTAMP NULL
             {team_cols_sql},
             UNIQUE KEY uq_round_key (round_key)
         )
@@ -1153,6 +1170,19 @@ def ensure_game_round_summary_table(db: Session, active_game: ActiveGame) -> Non
             db.execute(
                 text(f"ALTER TABLE `{table_name}` ADD COLUMN `{col}` VARCHAR(512) NULL DEFAULT NULL")
             )
+    graded_col = db.execute(
+        text(
+            "SELECT COUNT(*) FROM information_schema.COLUMNS "
+            "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = :tn AND COLUMN_NAME = 'round_graded_at'"
+        ),
+        {"tn": table_name},
+    ).scalar()
+    if not graded_col:
+        db.execute(
+            text(
+                f"ALTER TABLE `{table_name}` ADD COLUMN `round_graded_at` TIMESTAMP NULL DEFAULT NULL"
+            )
+        )
     db.commit()
 
 
@@ -1204,7 +1234,8 @@ def _fetch_round_summary_for_name(
     row = db.execute(
         text(
             f"""
-            SELECT round_key, round_name, round_slide, round_started_at, round_ended_at
+            SELECT round_key, round_name, round_slide, round_started_at, round_ended_at,
+                   round_graded_at
             FROM `{tname}` WHERE round_name = :rn LIMIT 1
             """
         ),
@@ -1214,16 +1245,20 @@ def _fetch_round_summary_for_name(
         return None
     started = row[3]
     ended = row[4]
+    graded = row[5]
     if isinstance(started, datetime) and started.tzinfo is None:
         started = started.replace(tzinfo=timezone.utc)
     if isinstance(ended, datetime) and ended.tzinfo is None:
         ended = ended.replace(tzinfo=timezone.utc)
+    if isinstance(graded, datetime) and graded.tzinfo is None:
+        graded = graded.replace(tzinfo=timezone.utc)
     return {
         "round_key": row[0],
         "round_name": row[1],
         "round_slide": row[2],
         "round_started_at": started,
         "round_ended_at": ended,
+        "round_graded_at": graded,
     }
 
 
@@ -1318,6 +1353,34 @@ def _question_is_last_in_round(
         return int(row[0]) == int(question_id)
     except (TypeError, ValueError):
         return False
+
+
+def _reset_round_summary_for_new_cycle(
+    db: Session,
+    active_game: ActiveGame,
+    game: GamesList,
+    round_name: str,
+) -> None:
+    """Clear end/grade markers when a round-mode round scope opens again."""
+    rn = (round_name or "").strip()
+    if not rn:
+        return
+    ensure_game_round_summary_table(db, active_game)
+    tname = _game_round_summary_table_name(game)
+    db.execute(
+        text(
+            f"""
+            UPDATE `{tname}`
+            SET round_ended_at = NULL, round_graded_at = NULL
+            WHERE round_name = :rn
+            """
+        ),
+        {"rn": rn},
+    )
+    db.commit()
+    _round_grading_committed.discard(
+        _round_grading_commit_key(active_game.id, rn)
+    )
 
 
 def _set_round_summary_ended(
@@ -4479,6 +4542,94 @@ def _maybe_refresh_team_answer_grade(
     )
 
 
+def _round_grading_commit_key(active_game_id: int, round_name: str) -> str:
+    return f"{int(active_game_id)}:{(round_name or '').strip()}"
+
+
+def _round_auto_grade_already_done(
+    db: Session,
+    active_game: ActiveGame,
+    game: GamesList,
+    round_name: str,
+) -> bool:
+    rn = (round_name or "").strip()
+    if not rn:
+        return True
+    key = _round_grading_commit_key(active_game.id, rn)
+    if key in _round_grading_committed:
+        return True
+    summary = _fetch_round_summary_for_name(db, game, rn)
+    if summary and summary.get("round_graded_at") is not None:
+        _round_grading_committed.add(key)
+        return True
+    return False
+
+
+def _mark_round_auto_graded(
+    db: Session,
+    active_game: ActiveGame,
+    game: GamesList,
+    round_name: str,
+    graded_at: datetime,
+) -> None:
+    rn = (round_name or "").strip()
+    if not rn:
+        return
+    ensure_game_round_summary_table(db, active_game)
+    tname = _game_round_summary_table_name(game)
+    graded_naive = _te_normalize_utc(graded_at).replace(tzinfo=None)
+    db.execute(
+        text(
+            f"""
+            UPDATE `{tname}` SET round_graded_at = :graded
+            WHERE round_name = :rn AND round_graded_at IS NULL
+            """
+        ),
+        {"rn": rn, "graded": graded_naive},
+    )
+    _round_grading_committed.add(_round_grading_commit_key(active_game.id, rn))
+
+
+def _apply_round_auto_grade_once(
+    db: Session,
+    active_game: ActiveGame,
+    game: GamesList,
+    game_table_name: str,
+    game_name_safe: str,
+    round_name: str,
+    *,
+    graded_at: Optional[datetime] = None,
+) -> bool:
+    """Grade all questions in a round once (type_game != 0). Returns True if grading ran."""
+    rn = (round_name or "").strip()
+    if not rn:
+        return False
+    if _resolve_type_game_for_round(db, game_table_name, rn) == 0:
+        return False
+    if _round_auto_grade_already_done(db, active_game, game, rn):
+        logger.info(
+            "Skip duplicate round auto-grade game=%s round=%s",
+            game_name_safe,
+            rn,
+        )
+        return False
+    team_ids = _active_game_team_ids(active_game)
+    if not team_ids:
+        return False
+    answers_table = f"active_teams_answers_{game_name_safe}"
+    _auto_grade_round_multislot(db, answers_table, game_table_name, rn, team_ids)
+    _mark_round_auto_graded(
+        db, active_game, game, rn, graded_at or _utc_now()
+    )
+    logger.info(
+        "Timer-end grade (round) game=%s round=%s teams=%s",
+        game_name_safe,
+        rn,
+        len(team_ids),
+    )
+    return True
+
+
 def _apply_grading_on_timer_end(
     db: Session,
     active_game: ActiveGame,
@@ -4491,13 +4642,19 @@ def _apply_grading_on_timer_end(
     """
     Persist grades when a question or round timer ends (natural expiry or STOP/PAUSE).
     Classic mode (type_game == 0): grade one question.
-    Round mode (type_game != 0): grade all questions in the round.
+    Round mode (type_game != 0): grade all questions in the round (once per round).
     """
+    game = db.query(GamesList).filter(GamesList.id == active_game.game_id).first()
+    if not game:
+        return
     team_ids = _active_game_team_ids(active_game)
     if not team_ids:
         return
     answers_table = f"active_teams_answers_{game_name_safe}"
     if question_id > 0:
+        rn = _fetch_question_round_name(db, game_table_name, question_id)
+        if rn and _resolve_type_game_for_round(db, game_table_name, rn) != 0:
+            return
         _auto_grade_question_multislot(
             db, answers_table, game_table_name, question_id, team_ids
         )
@@ -4508,15 +4665,15 @@ def _apply_grading_on_timer_end(
             len(team_ids),
         )
     elif (round_name or "").strip():
-        _auto_grade_round_multislot(
-            db, answers_table, game_table_name, round_name.strip(), team_ids
-        )
-        logger.info(
-            "Timer-end grade (round) game=%s round=%s teams=%s",
+        if not _apply_round_auto_grade_once(
+            db,
+            active_game,
+            game,
+            game_table_name,
             game_name_safe,
-            round_name.strip(),
-            len(team_ids),
-        )
+            round_name,
+        ):
+            return
     else:
         return
     db.commit()
@@ -4549,6 +4706,17 @@ def _player_grades_revealed_for_question(
         return True
     type_game = _resolve_type_game_for_round(db, game_table, round_name)
     if type_game != 0:
+        ag = (
+            db.query(ActiveGame)
+            .filter(ActiveGame.is_started == "running")
+            .first()
+        )
+        if ag:
+            g = db.query(GamesList).filter(GamesList.id == ag.game_id).first()
+            if g:
+                summary = _fetch_round_summary_for_name(db, g, round_name)
+                if summary and summary.get("round_ended_at") is not None:
+                    return True
         if (
             _round_track_active
             and _round_track_round_name == round_name
@@ -4758,18 +4926,18 @@ async def _run_scheduled_auto_grade_round(
         ag = db.query(ActiveGame).filter(ActiveGame.id == active_game_id).first()
         if not ag or ag.is_started != "running":
             return
-        team_ids = _active_game_team_ids(ag)
-        if not team_ids:
+        g = db.query(GamesList).filter(GamesList.id == ag.game_id).first()
+        if not g:
             return
-        answers_table = f"active_teams_answers_{game_name_safe}"
-        _auto_grade_round_multislot(db, answers_table, game_table_name, round_name, team_ids)
-        db.commit()
-        logger.info(
-            "Auto-grade (round, type_game!=0) game=%s round=%s teams=%s",
-            game_name_safe,
-            round_name,
-            len(team_ids),
-        )
+        if _apply_round_auto_grade_once(
+            db, ag, g, game_table_name, game_name_safe, round_name
+        ):
+            db.commit()
+            logger.info(
+                "Auto-grade (round, type_game!=0) game=%s round=%s",
+                game_name_safe,
+                round_name,
+            )
     except Exception as e:
         logger.exception("Auto-grade round failed: %s", e)
         try:
@@ -8927,6 +9095,11 @@ async def trigger_timer(request: TimerTriggerRequest, db: Session = Depends(get_
             _question_track_round_name = round_name
         elif timer_action in ("STOP_TIMER", "PAUSE_TIMER"):
             type_game = _resolve_type_game_for_round(db, game_table_name, round_name)
+            round_closing_via_stop = (
+                type_game != 0
+                and _round_track_active
+                and _round_track_ends_at is not None
+            )
             if type_game == 0:
                 if _server_answer_window_question_id > 0:
                     pending_grade_qid = _server_answer_window_question_id
@@ -8949,7 +9122,7 @@ async def trigger_timer(request: TimerTriggerRequest, db: Session = Depends(get_
                     _set_round_summary_ended(db, active_game, game, rn_end, ts_utc)
                     _materialize_round_summary_discon(db, active_game, game, rn_end)
                 _clear_round_track_window()
-            if type_game != 0 and not _round_scope_still_open():
+            if round_closing_via_stop:
                 pending_grade_round = (
                     round_name or _round_track_round_name or ""
                 ).strip()
@@ -9011,18 +9184,28 @@ async def trigger_timer(request: TimerTriggerRequest, db: Session = Depends(get_
 
         # Round-scoped player tracking (type_game != 0): window_id fixed for the round until STOP / LAST end
         if timer_action == "START_TIME" and _id > 0 and _timer != 0:
-            if (
-                (not _round_track_active)
-                or (_round_track_active_game_id != active_game.id)
-                or (_round_track_round_name != round_name)
-            ):
-                _round_track_active = True
-                _round_track_active_game_id = active_game.id
-                _round_track_round_name = round_name
-                _round_track_window_id = f"{active_game.id}:{round_name}:r:{int(ts_utc.timestamp())}"
-                _round_track_ends_at = None
-            # Keep round_mode true in /timer/active between per-question slides (before LAST).
-            _round_track_final_timer = int(_timer)
+            summary_rn = _fetch_round_summary_for_name(db, game, round_name)
+            round_already_closed = bool(
+                summary_rn and summary_rn.get("round_ended_at") is not None
+            )
+            if not round_already_closed:
+                if (
+                    (not _round_track_active)
+                    or (_round_track_active_game_id != active_game.id)
+                    or (_round_track_round_name != round_name)
+                ):
+                    _reset_round_summary_for_new_cycle(
+                        db, active_game, game, round_name
+                    )
+                    _round_track_active = True
+                    _round_track_active_game_id = active_game.id
+                    _round_track_round_name = round_name
+                    _round_track_window_id = (
+                        f"{active_game.id}:{round_name}:r:{int(ts_utc.timestamp())}"
+                    )
+                    _round_track_ends_at = None
+                # Keep round_mode true in /timer/active between per-question slides (before LAST).
+                _round_track_final_timer = int(_timer)
         if timer_action == "LAST_TIMER":
             if _timer != 0 and timer_end_utc is not None:
                 _round_track_ends_at = timer_end_utc
@@ -9049,6 +9232,8 @@ async def trigger_timer(request: TimerTriggerRequest, db: Session = Depends(get_
         }
         if timer_end_str is not None:
             broadcast_obj["timer_end"] = timer_end_str
+        if timer_action == "START_TIME" and _timer != 0:
+            broadcast_obj["round_scope_open"] = _round_scope_still_open()
         if timer_action in ("STOP_TIMER", "PAUSE_TIMER"):
             broadcast_obj["round_scope_open"] = _round_scope_still_open()
         broadcast_message = json.dumps(broadcast_obj)

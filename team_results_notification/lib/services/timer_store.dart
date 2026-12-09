@@ -826,7 +826,11 @@ class TimerStore {
 
     if (roundModeSlideStart) {
       final rn = message['round_name']?.toString() ?? '';
-      if (rn.isNotEmpty) {
+      final scopeOpen = message['round_scope_open'] == true;
+      final expired =
+          rn.isNotEmpty && await isRoundFinalTimerExpired(rn);
+      // Do not clear expired on post-round slides; server sets round_scope_open when reopening.
+      if (rn.isNotEmpty && (scopeOpen || !expired)) {
         await _removeRoundFinalTimerExpired(prefs, rn);
       }
     }
