@@ -137,7 +137,7 @@ class _AnalyticsDashboardPageState extends State<AnalyticsDashboardPage> {
     ScaffoldMessenger.of(context).showSnackBar(
       const SnackBar(
         content: Text(
-          'This round has not started yet. It will become available after the first slide is recorded in action_game_control.',
+          'This round has not started yet. It opens after round intro (START_GAME) or the first question timer.',
         ),
       ),
     );

@@ -1419,7 +1419,7 @@ class DatabaseService {
     }
   }
 
-  /// Rounds that have started (rows in action_game_control for this active game).
+  /// Rounds started (START_GAME / round_# or action_game_control) for this active game.
   static Future<Map<String, dynamic>> getActiveGameStartedRounds(int activeGameId) async {
     try {
       final response = await http.get(

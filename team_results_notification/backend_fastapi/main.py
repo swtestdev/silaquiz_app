@@ -1587,6 +1587,56 @@ def _started_round_names_in_control_table(db: Session, game: GamesList) -> List[
         return []
 
 
+def _round_started_in_summary_table(
+    db: Session, game: GamesList, round_name: str
+) -> bool:
+    """True when game_round_summary has round_started_at (START_GAME / round_#)."""
+    if not round_name or not str(round_name).strip():
+        return False
+    summary = _fetch_round_summary_for_name(db, game, round_name.strip())
+    return bool(summary and summary.get("round_started_at") is not None)
+
+
+def _started_round_names_in_summary_table(
+    db: Session, game: GamesList
+) -> List[str]:
+    if not _round_summary_table_exists(db, game):
+        return []
+    tname = _game_round_summary_table_name(game)
+    try:
+        rows = db.execute(
+            text(
+                f"""
+                SELECT DISTINCT round_name FROM `{tname}`
+                WHERE round_name IS NOT NULL AND round_name != ''
+                  AND round_started_at IS NOT NULL
+                ORDER BY round_name
+                """
+            )
+        ).fetchall()
+        return [str(r[0]) for r in rows if r[0]]
+    except Exception as e:
+        logger.warning("Could not list summary-started rounds from %s: %s", tname, e)
+        return []
+
+
+def _round_started_for_live_grading(
+    db: Session, game: GamesList, round_name: str
+) -> bool:
+    """Round intro (START_GAME) or first timer row in action_game_control."""
+    return _round_started_in_control_table(
+        db, game, round_name
+    ) or _round_started_in_summary_table(db, game, round_name)
+
+
+def _started_round_names_for_live_grading(
+    db: Session, game: GamesList
+) -> List[str]:
+    names: Set[str] = set(_started_round_names_in_control_table(db, game))
+    names.update(_started_round_names_in_summary_table(db, game))
+    return sorted(names, key=lambda s: s.casefold())
+
+
 def _resolve_game_question_for_slide(
     db: Session,
     control_table_name: str,
@@ -7081,7 +7131,7 @@ async def get_active_game_started_rounds(
     active_game_id: int,
     db: Session = Depends(get_db),
 ):
-    """Which rounds have started (recorded in action_game_control_<game>)."""
+    """Rounds started via START_GAME (round_#) or action_game_control_<game>."""
     try:
         active_game = db.query(ActiveGame).filter(ActiveGame.id == active_game_id).first()
         if not active_game:
@@ -7091,7 +7141,7 @@ async def get_active_game_started_rounds(
             return {"success": False, "message": "Game not found"}
         table_name = _action_game_control_table_name(game)
         table_exists = _action_game_control_table_exists(db, table_name)
-        started = _started_round_names_in_control_table(db, game) if table_exists else []
+        started = _started_round_names_for_live_grading(db, game)
         return {
             "success": True,
             "control_table_exists": table_exists,
@@ -7119,10 +7169,10 @@ async def get_round_grading_grid(
         game = db.query(GamesList).filter(GamesList.id == active_game.game_id).first()
         if not game:
             return {"success": False, "message": "Game not found"}
-        if not _round_started_in_control_table(db, game, round_name):
+        if not _round_started_for_live_grading(db, game, round_name):
             return {
                 "success": False,
-                "message": "Round has not started yet (no records in action_game_control)",
+                "message": "Round has not started yet (no START_GAME or action_game_control)",
             }
         data = _build_round_grading_grid(db, active_game, game, round_name)
         return {"success": True, **data}
@@ -7148,10 +7198,10 @@ async def get_question_review(
         game = db.query(GamesList).filter(GamesList.id == active_game.game_id).first()
         if not game:
             return {"success": False, "message": "Game not found"}
-        if not _round_started_in_control_table(db, game, round_name):
+        if not _round_started_for_live_grading(db, game, round_name):
             return {
                 "success": False,
-                "message": "Round has not started yet (no records in action_game_control)",
+                "message": "Round has not started yet (no START_GAME or action_game_control)",
             }
         data = _build_question_review_payload(db, active_game, game, round_name, question_id)
         return {"success": True, **data}
@@ -7178,10 +7228,10 @@ async def get_round_list_review(
         game = db.query(GamesList).filter(GamesList.id == active_game.game_id).first()
         if not game:
             return {"success": False, "message": "Game not found"}
-        if not _round_started_in_control_table(db, game, round_name):
+        if not _round_started_for_live_grading(db, game, round_name):
             return {
                 "success": False,
-                "message": "Round has not started yet (no records in action_game_control)",
+                "message": "Round has not started yet (no START_GAME or action_game_control)",
             }
         data = _build_round_list_review_payload(db, active_game, game, round_name)
         if not data.get("round_uses_shared_list"):
@@ -7216,10 +7266,10 @@ async def post_question_review_batch(
         game = db.query(GamesList).filter(GamesList.id == active_game.game_id).first()
         if not game:
             return {"success": False, "message": "Game not found"}
-        if not _round_started_in_control_table(db, game, round_name):
+        if not _round_started_for_live_grading(db, game, round_name):
             return {
                 "success": False,
-                "message": "Round has not started yet (no records in action_game_control)",
+                "message": "Round has not started yet (no START_GAME or action_game_control)",
             }
         game_table = _resolve_game_table_for_list_entry(db, game)
         game_name_safe = (
@@ -7280,10 +7330,10 @@ async def post_round_list_review_batch(
         game = db.query(GamesList).filter(GamesList.id == active_game.game_id).first()
         if not game:
             return {"success": False, "message": "Game not found"}
-        if not _round_started_in_control_table(db, game, round_name):
+        if not _round_started_for_live_grading(db, game, round_name):
             return {
                 "success": False,
-                "message": "Round has not started yet (no records in action_game_control)",
+                "message": "Round has not started yet (no START_GAME or action_game_control)",
             }
         game_table = _resolve_game_table_for_list_entry(db, game)
         game_name_safe = (
@@ -7351,10 +7401,10 @@ async def post_admin_grade(
         if not qmeta:
             return {"success": False, "message": "Question not found"}
         round_name = qmeta[0]
-        if not round_name or not _round_started_in_control_table(db, game, str(round_name)):
+        if not round_name or not _round_started_for_live_grading(db, game, str(round_name)):
             return {
                 "success": False,
-                "message": "Round has not started yet (no records in action_game_control)",
+                "message": "Round has not started yet (no START_GAME or action_game_control)",
             }
 
         qrow = qmeta
@@ -7534,10 +7584,10 @@ async def get_round_app_tracking(
         game = db.query(GamesList).filter(GamesList.id == active_game.game_id).first()
         if not game:
             return {"success": False, "message": "Game not found"}
-        if not _round_started_in_control_table(db, game, round_name):
+        if not _round_started_for_live_grading(db, game, round_name):
             return {
                 "success": False,
-                "message": "Round has not started yet (no records in action_game_control)",
+                "message": "Round has not started yet (no START_GAME or action_game_control)",
             }
         data = _build_round_player_tracking_matrix(db, active_game, game, round_name)
         return {"success": True, **data}
@@ -7564,10 +7614,10 @@ async def get_round_app_tracking_player(
         game = db.query(GamesList).filter(GamesList.id == active_game.game_id).first()
         if not game:
             return {"success": False, "message": "Game not found"}
-        if not _round_started_in_control_table(db, game, round_name):
+        if not _round_started_for_live_grading(db, game, round_name):
             return {
                 "success": False,
-                "message": "Round has not started yet (no records in action_game_control)",
+                "message": "Round has not started yet (no START_GAME or action_game_control)",
             }
         detail = _build_round_player_tracking_detail(
             db, active_game, game, round_name, user_id
